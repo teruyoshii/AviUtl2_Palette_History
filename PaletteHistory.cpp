@@ -6,7 +6,7 @@
 //		オブジェクトの色設定項目に使われた色を自動的に先頭へ積み上げていく。
 //		AviUtl2側のプリセット名(ラベル)が付いたスロットは更新対象から除外する。
 //
-//	v0.1 By teruyoshi
+//	v1.0 By teruyoshi
 //----------------------------------------------------------------------------------
 #define NOMINMAX
 #include <windows.h>
@@ -33,6 +33,7 @@
 #define IDC_BTN_CANCEL        2007
 #define IDC_RADIO_KEYONLY     2008
 #define IDC_CHECK_PALETTE_OPEN 2009
+#define IDC_CHECK_LOG_UPDATE  2010
 
 #define WM_APP_FOCUS_CHANGED  (WM_APP + 1)
 #define WM_APP_OBJECT_UPDATED (WM_APP + 2)
@@ -54,6 +55,7 @@ HWND g_radio_keyonly = nullptr;
 HWND g_edit_debounce_sec = nullptr;
 HWND g_check_protect = nullptr;
 HWND g_check_palette_open = nullptr;
+HWND g_check_log_update = nullptr;
 HWND g_static_note = nullptr;	// ショートカットキーの案内(補注)。小さいフォントで表示する
 HFONT g_note_font = nullptr;	// 補注用のフォント
 
@@ -70,6 +72,7 @@ UpdateMode g_update_mode = UpdateMode::FocusConfirm;
 int g_debounce_seconds = 2;
 bool g_protect_labeled = true;
 bool g_only_when_palette_open = false; // trueの場合、色設定ウィンドウで対象パレットを開いている時だけpushする
+bool g_log_on_update = false; // trueの場合、履歴更新時に「履歴を更新しました」のログを出す
 
 //---------------------------------------------------------------------
 //	実行時状態
@@ -105,9 +108,6 @@ EXTERN_C __declspec(dllexport) COMMON_PLUGIN_TABLE* GetCommonPluginTable(void) {
 
 void log_line(const std::wstring& message) {
 	if (logger) logger->log(logger, message.c_str());
-}
-void set_status(const std::wstring& message) {
-	log_line(message);
 }
 
 //=======================================================================
@@ -174,6 +174,7 @@ void load_settings() {
 		else if (key == L"debounce_sec") g_debounce_seconds = std::max(1, _wtoi(value.c_str()));
 		else if (key == L"protect") g_protect_labeled = (value == L"1");
 		else if (key == L"require_palette_open") g_only_when_palette_open = (value == L"1");
+		else if (key == L"log_update") g_log_on_update = (value == L"1");
 	}
 }
 void save_settings() {
@@ -183,6 +184,7 @@ void save_settings() {
 	ss << L"debounce_sec=" << g_debounce_seconds << L"\n";
 	ss << L"protect=" << (g_protect_labeled ? L"1" : L"0") << L"\n";
 	ss << L"require_palette_open=" << (g_only_when_palette_open ? L"1" : L"0") << L"\n";
+	ss << L"log_update=" << (g_log_on_update ? L"1" : L"0") << L"\n";
 	write_file_utf8(get_settings_path(), ss.str());
 }
 
@@ -279,7 +281,7 @@ void patch_missing_labels(const std::wstring& name, const std::map<int, std::wst
 	std::wstringstream out;
 	for (auto& l : lines) out << l << L"\n";
 	write_file_utf8(get_palette_file_path(name), out.str());
-	set_status(L"[PaletteHistory] set_palette_info後に消えたラベルを検知し復元しました");
+	log_line(L"[PaletteHistory] set_palette_info後に消えたラベルを検知し復元しました");
 }
 
 //=======================================================================
@@ -387,14 +389,14 @@ void flush_working_set(EDIT_SECTION* edit, const HistoryWorkingSet& ws) {
 	if (!ws.label_map.empty()) {
 		patch_missing_labels(g_target_palette, ws.label_map);
 	}
-	set_status(L"[PaletteHistory] 履歴を更新しました");
+	if (g_log_on_update) log_line(L"[PaletteHistory] 履歴を更新しました");
 }
 
 //=======================================================================
 //	オブジェクトの色設定項目を全て走査する。
-//	get_object_alias()で得たエイリアス文字列からeffect.nameを抽出し、
-//	enum_effect_item()でCOLOR型の項目名を調べ、get_object_item_value()で
-//	実際の値を読む。(ここでは値の収集のみ行い、履歴への反映は行わない)
+//	get_effect_list()でエフェクトハンドルを列挙し、enum_effect_item()で
+//	COLOR型の項目名を調べ、get_effect_item_value()で実際の値を読む。
+//	(ここでは値の収集のみ行い、履歴への反映は行わない)
 //=======================================================================
 bool parse_color_value(const std::string& value_utf8, unsigned char& r, unsigned char& g, unsigned char& b) {
 	// 想定フォーマット: 6桁16進("RRGGBB")。透明色等でこの形式でない場合はfalse
@@ -410,45 +412,33 @@ bool parse_color_value(const std::string& value_utf8, unsigned char& r, unsigned
 void collect_object_colors(EDIT_SECTION* edit, OBJECT_HANDLE object, std::vector<ColorItemValue>& out) {
 	out.clear();
 	if (!object) return;
-	LPCSTR alias = edit->get_object_alias(object);
-	if (!alias) return;
 
-	// [Object.N] 内の effect.name= を抽出 (同名エフェクトの重複順に":n"サフィックスを付与)
-	std::string alias_text(alias);
-	std::istringstream iss(alias_text);
-	std::string line;
-	std::map<std::wstring, int> occurrence;
-	std::vector<std::wstring> targets; // get_object_item_value に渡す effect 名(サフィックス込み)
-	std::vector<std::wstring> base_names;
-	const std::string key = "effect.name=";
-	while (std::getline(iss, line)) {
-		if (line.rfind(key, 0) == 0) {
-			std::string value = line.substr(key.size());
-			while (!value.empty() && value.back() == '\r') value.pop_back();
-			std::wstring name = utf8_to_wide(value);
-			int idx = occurrence[name]++;
-			std::wstring suffix = (idx == 0) ? L"" : (L":" + std::to_wstring(idx));
-			targets.push_back(name + suffix);
-			base_names.push_back(name);
-		}
-	}
-	// targets[i] は get_object_item_value() に渡す effect 名(サフィックス込み)
-	for (size_t i = 0; i < targets.size(); i++) {
-		struct EnumParam { std::vector<std::wstring>* items; };
+	int effect_num = edit->get_effect_list(object, nullptr, 0);
+	if (effect_num <= 0) return;
+	std::vector<EFFECT_HANDLE> effects(effect_num);
+	effect_num = edit->get_effect_list(object, effects.data(), effect_num);
+
+	std::map<std::wstring, int> occurrence; // 同名エフェクトの重複順に":n"サフィックスを付与するためのキー生成用
+	for (int i = 0; i < effect_num; i++) {
+		EFFECT_HANDLE fx = effects[i];
+		LPCWSTR name = edit->get_effect_name(fx);
+		if (!name) continue;
+		std::wstring base(name);
+		int idx = occurrence[base]++;
+		std::wstring key_name = (idx == 0) ? base : (base + L":" + std::to_wstring(idx));
+
 		std::vector<std::wstring> color_items;
-		EnumParam p{ &color_items };
-		edit_handle->enum_effect_item(base_names[i].c_str(), &p, [](void* param, LPCWSTR name, int type) {
+		edit_handle->enum_effect_item(base.c_str(), &color_items, [](void* param, LPCWSTR item_name, int type) {
 			if (type != EDIT_HANDLE::EFFECT_ITEM_TYPE_COLOR) return;
-			auto* p = reinterpret_cast<EnumParam*>(param);
-			p->items->push_back(name);
+			reinterpret_cast<std::vector<std::wstring>*>(param)->push_back(item_name);
 		});
 
 		for (auto& item_name : color_items) {
-			LPCSTR value = edit->get_object_item_value(object, targets[i].c_str(), item_name.c_str());
+			LPCSTR value = edit->get_effect_item_value(fx, item_name.c_str());
 			if (!value) continue;
 			unsigned char r, g, b;
 			if (parse_color_value(value, r, g, b)) {
-				out.push_back({ targets[i] + L"::" + item_name, r, g, b });
+				out.push_back({ key_name + L"::" + item_name, r, g, b });
 			}
 		}
 	}
@@ -488,7 +478,7 @@ void push_changed_colors(EDIT_SECTION* edit, const std::vector<ColorItemValue>& 
 	// 変化した色をメモリ上でまとめて反映
 	HistoryWorkingSet ws;
 	if (!load_working_set(ws)) {
-		set_status(L"[PaletteHistory] パレット「" + g_target_palette + L"」が見つからないため更新をスキップしました");
+		log_line(L"[PaletteHistory] パレット「" + g_target_palette + L"」が見つからないため更新をスキップしました");
 		return;
 	}
 	for (auto& c : changed) {
@@ -533,6 +523,7 @@ void apply_settings_from_ui() {
 	g_debounce_seconds = std::max(1, _wtoi(buf));
 	g_protect_labeled = (SendMessage(g_check_protect, BM_GETCHECK, 0, 0) == BST_CHECKED);
 	g_only_when_palette_open = (SendMessage(g_check_palette_open, BM_GETCHECK, 0, 0) == BST_CHECKED);
+	g_log_on_update = (SendMessage(g_check_log_update, BM_GETCHECK, 0, 0) == BST_CHECKED);
 }
 
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -595,6 +586,7 @@ void populate_dialog_from_settings() {
 	SetWindowTextW(g_edit_debounce_sec, buf);
 	SendMessage(g_check_protect, BM_SETCHECK, g_protect_labeled ? BST_CHECKED : BST_UNCHECKED, 0);
 	SendMessage(g_check_palette_open, BM_SETCHECK, g_only_when_palette_open ? BST_CHECKED : BST_UNCHECKED, 0);
+	SendMessage(g_check_log_update, BM_SETCHECK, g_log_on_update ? BST_CHECKED : BST_UNCHECKED, 0);
 }
 
 LRESULT CALLBACK config_dlg_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -604,7 +596,7 @@ LRESULT CALLBACK config_dlg_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM 
 				case IDC_BTN_OK:
 					apply_settings_from_ui();
 					save_settings();
-					set_status(L"[PaletteHistory] 設定を保存しました");
+					log_line(L"[PaletteHistory] 設定を保存しました");
 					DestroyWindow(hwnd);
 					return 0;
 				case IDC_BTN_CANCEL:
@@ -627,7 +619,7 @@ LRESULT CALLBACK config_dlg_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM 
 			break;
 
 		case WM_DESTROY:
-			g_edit_palette_name = g_radio_focus = g_radio_debounce = g_radio_keyonly = g_edit_debounce_sec = g_check_protect = g_check_palette_open = g_static_note = nullptr;
+			g_edit_palette_name = g_radio_focus = g_radio_debounce = g_radio_keyonly = g_edit_debounce_sec = g_check_protect = g_check_palette_open = g_check_log_update = g_static_note = nullptr;
 			PostQuitMessage(0); // このウィンドウ専用のメッセージループのみを抜ける
 			return 0;
 	}
@@ -635,7 +627,7 @@ LRESULT CALLBACK config_dlg_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM 
 }
 // 設定ダイアログのUI
 void show_config_dialog(HWND parent, HINSTANCE dll_hinst) {
-	int dw = 400, dh = 480;
+	int dw = 400, dh = 520;
 	int x = CW_USEDEFAULT, y = CW_USEDEFAULT;
 	if (parent && IsWindow(parent)) {
 		RECT prc;
@@ -686,10 +678,13 @@ void show_config_dialog(HWND parent, HINSTANCE dll_hinst) {
 	g_check_palette_open = CreateWindowEx(0, WC_BUTTON, config->translate(config, L"対象パレットを開いているときのみ更新する"), WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
 		16, 328, 340, 24, dlg, (HMENU)IDC_CHECK_PALETTE_OPEN, hinst, nullptr);
 
+	g_check_log_update = CreateWindowEx(0, WC_BUTTON, config->translate(config, L"履歴更新時にログを出力する"), WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
+		16, 356, 340, 24, dlg, (HMENU)IDC_CHECK_LOG_UPDATE, hinst, nullptr);
+
 	CreateWindowEx(0, WC_BUTTON, config->translate(config, L"OK"), WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_DEFPUSHBUTTON | WS_GROUP,
-		60, 380, 100, 30, dlg, (HMENU)IDC_BTN_OK, hinst, nullptr);
+		60, 414, 100, 30, dlg, (HMENU)IDC_BTN_OK, hinst, nullptr);
 	CreateWindowEx(0, WC_BUTTON, config->translate(config, L"キャンセル"), WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
-		220, 380, 100, 30, dlg, (HMENU)IDC_BTN_CANCEL, hinst, nullptr);
+		220, 414, 100, 30, dlg, (HMENU)IDC_BTN_CANCEL, hinst, nullptr);
 
 	SendMessage(dlg, DM_SETDEFID, IDC_BTN_OK, 0);
 	populate_dialog_from_settings();

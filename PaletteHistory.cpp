@@ -17,6 +17,8 @@
 #include <map>
 #include <array>
 #include <algorithm>
+#include <chrono>
+#include <optional>
 
 #include "plugin2.h"
 #include "logger2.h"
@@ -37,7 +39,6 @@
 
 #define WM_APP_FOCUS_CHANGED  (WM_APP + 1)
 #define WM_APP_OBJECT_UPDATED (WM_APP + 2)
-#define TIMER_ID_DEBOUNCE 1
 
 //---------------------------------------------------------------------
 //	グローバルハンドル
@@ -77,16 +78,42 @@ bool g_log_on_update = false; // trueの場合、履歴更新時に「履歴を�
 //---------------------------------------------------------------------
 //	実行時状態
 //---------------------------------------------------------------------
+
+class ColorItemKey {
+  public:
+    EFFECT_HANDLE effect;
+    std::wstring item_name;
+    ColorItemKey(EFFECT_HANDLE effect, const std::wstring& item_name) : effect(effect), item_name(item_name) {}
+
+    bool operator==(const ColorItemKey& other) const {
+        return effect == other.effect && item_name == other.item_name;
+    }
+};
+
 // オブジェクトが持つ1つの色設定項目の値
-// key: エフェクトターゲット名(":n"サフィックス込み) + "::" + 項目名 で一意に識別する
 struct ColorItemValue {
-	std::wstring key;
+	ColorItemKey key;
 	unsigned char r = 0, g = 0, b = 0;
 };
 
 OBJECT_HANDLE g_last_focus_object = nullptr;
 bool g_has_last_focus = false;
 std::vector<ColorItemValue> g_focus_snapshot; // g_last_focus_objectがフォーカスされた時点の色情報
+
+struct HistoryWorkingSet {
+	bool valid = false;
+	std::vector<unsigned char> r, g, b;	// サイズ64、現在の内容
+	std::vector<int> free_order;			// 保護されていないスロット番号、先頭=最新
+	std::map<int, std::wstring> label_map;	// 保護スロットのラベル (index -> ラベル文字列)
+};
+
+class LastUpdateInfo {
+  public:
+    std::chrono::steady_clock::time_point last_update_time;
+    HistoryWorkingSet original_working_set;
+};
+
+std::optional<LastUpdateInfo> g_last_update_info;
 
 //---------------------------------------------------------------------
 //	汎用プラグイン構造体定義
@@ -311,12 +338,6 @@ void bootstrap_palette_if_missing() {
 //	保護スロット(ラベル付き)は動かさず、それ以外のスロットで
 //	新しい色を先頭に、既存重複は同一色スロットを先頭に繰り上げる。
 //=======================================================================
-struct HistoryWorkingSet {
-	bool valid = false;
-	std::vector<unsigned char> r, g, b;	// サイズ64、現在の内容
-	std::vector<int> free_order;			// 保護されていないスロット番号、先頭=最新
-	std::map<int, std::wstring> label_map;	// 保護スロットのラベル (index -> ラベル文字列)
-};
 
 // パレットの現在値とラベルは.paletteファイルの直読みから取得する。
 // (get_palette_infoのみに頼らない理由: セッション中の古いスナップショットを
@@ -418,19 +439,15 @@ void collect_object_colors(EDIT_SECTION* edit, OBJECT_HANDLE object, std::vector
 	std::vector<EFFECT_HANDLE> effects(effect_num);
 	effect_num = edit->get_effect_list(object, effects.data(), effect_num);
 
-	std::map<std::wstring, int> occurrence; // 同名エフェクトの重複順に":n"サフィックスを付与するためのキー生成用
 	for (int i = 0; i < effect_num; i++) {
 		EFFECT_HANDLE fx = effects[i];
 		LPCWSTR name = edit->get_effect_name(fx);
 		if (!name) continue;
 		std::wstring base(name);
-		int idx = occurrence[base]++;
-		std::wstring key_name = (idx == 0) ? base : (base + L":" + std::to_wstring(idx));
-
 		std::vector<std::wstring> color_items;
 		edit_handle->enum_effect_item(base.c_str(), &color_items, [](void* param, LPCWSTR item_name, int type) {
 			if (type != EDIT_HANDLE::EFFECT_ITEM_TYPE_COLOR) return;
-			reinterpret_cast<std::vector<std::wstring>*>(param)->push_back(item_name);
+			static_cast<std::vector<std::wstring>*>(param)->push_back(item_name);
 		});
 
 		for (auto& item_name : color_items) {
@@ -438,7 +455,7 @@ void collect_object_colors(EDIT_SECTION* edit, OBJECT_HANDLE object, std::vector
 			if (!value) continue;
 			unsigned char r, g, b;
 			if (parse_color_value(value, r, g, b)) {
-				out.push_back({ key_name + L"::" + item_name, r, g, b });
+				out.push_back(ColorItemValue{ ColorItemKey(fx, item_name), r, g, b });
 			}
 		}
 	}
@@ -459,7 +476,8 @@ bool is_target_palette_open(EDIT_SECTION* edit) {
 // beforeとafterを項目キーで突き合わせ、値が変化した(または新規に増えた)色だけを履歴へ反映する。
 // respect_palette_open_option: trueの場合のみ「historyパレットを開いているときのみ更新する」
 // オプションを適用する。手動pushコマンドはこのオプションに関わらず常に実行したいためfalseを渡す。
-void push_changed_colors(EDIT_SECTION* edit, const std::vector<ColorItemValue>& before, const std::vector<ColorItemValue>& after, bool respect_palette_open_option) {
+// use_previous_snapshot_if_not_stale: 一定秒数以内に前回のpushがあれば、前回のpush時点のスナップショットをbeforeとして使う。
+void push_changed_colors(EDIT_SECTION* edit, const std::vector<ColorItemValue>& before, const std::vector<ColorItemValue>& after, bool respect_palette_open_option, bool use_previous_snapshot_if_not_stale) {
 	if (respect_palette_open_option && g_only_when_palette_open && !is_target_palette_open(edit)) return;
 
 	std::vector<std::array<unsigned char, 3>> changed;
@@ -481,10 +499,20 @@ void push_changed_colors(EDIT_SECTION* edit, const std::vector<ColorItemValue>& 
 		log_line(L"[PaletteHistory] パレット「" + g_target_palette + L"」が見つからないため更新をスキップしました");
 		return;
 	}
+  if (use_previous_snapshot_if_not_stale && g_last_update_info.has_value()) {
+    auto now = std::chrono::steady_clock::now();
+    auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - g_last_update_info->last_update_time).count();
+    if (elapsed <= g_debounce_seconds) {
+      ws = g_last_update_info->original_working_set; // 前回push時点のスナップショットを使う
+    }
+  }
+  HistoryWorkingSet original_ws = ws; // 元の状態を保持
 	for (auto& c : changed) {
 		apply_mru_update(ws, c[0], c[1], c[2]);
 	}
 	flush_working_set(edit, ws);
+
+  g_last_update_info = LastUpdateInfo{ std::chrono::steady_clock::now(), original_ws };
 }
 
 //=======================================================================
@@ -504,7 +532,7 @@ void on_manual_push_command(EDIT_SECTION* edit) {
 	OBJECT_HANDLE obj = edit->get_focus_object();
 	std::vector<ColorItemValue> current;
 	collect_object_colors(edit, obj, current);
-	push_changed_colors(edit, g_focus_snapshot, current, false); // 手動pushは常に実行する
+	push_changed_colors(edit, g_focus_snapshot, current, false, false); // 手動pushは常に実行する
 	g_focus_snapshot = current; // 次回比較の基準を更新
 }
 
@@ -538,7 +566,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
 					if (g_update_mode == UpdateMode::FocusConfirm && g_has_last_focus && g_last_focus_object) {
 						std::vector<ColorItemValue> current;
 						collect_object_colors(edit, g_last_focus_object, current);
-						push_changed_colors(edit, g_focus_snapshot, current, true);
+						push_changed_colors(edit, g_focus_snapshot, current, true, false);
 					}
 					// 新しくフォーカスされたオブジェクトの色情報を次回比較用の基準値として保存
 					collect_object_colors(edit, new_focus, g_focus_snapshot);
@@ -551,22 +579,15 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
 
 		case WM_APP_OBJECT_UPDATED:
 			if (g_update_mode == UpdateMode::Debounce) {
-				SetTimer(hwnd, TIMER_ID_DEBOUNCE, (UINT)(g_debounce_seconds * 1000), nullptr);
-			}
-			return 0;
-
-		case WM_TIMER:
-			if (wparam == TIMER_ID_DEBOUNCE) {
-				KillTimer(hwnd, TIMER_ID_DEBOUNCE);
-				edit_handle->call_edit_section_param(nullptr, [](void*, EDIT_SECTION* edit) {
-					OBJECT_HANDLE obj = edit->get_focus_object();
-					std::vector<ColorItemValue> current;
-					collect_object_colors(edit, obj, current);
-					push_changed_colors(edit, g_focus_snapshot, current, true);
-					g_focus_snapshot = current; // 次回のデバウンス比較の基準を更新
-				});
-				return 0;
-			}
+        edit_handle->call_edit_section_param(nullptr, [](void*, EDIT_SECTION* edit) {
+          OBJECT_HANDLE obj = edit->get_focus_object();
+          std::vector<ColorItemValue> current;
+          collect_object_colors(edit, obj, current);
+          push_changed_colors(edit, g_focus_snapshot, current, true, true);
+          g_focus_snapshot = current; // 次回のデバウンス比較の基準を更新
+        });
+        return 0;
+      }
 			break;
 	}
 	return DefWindowProc(hwnd, message, wparam, lparam);

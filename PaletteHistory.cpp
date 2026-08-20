@@ -39,6 +39,8 @@
 
 #define WM_APP_FOCUS_CHANGED  (WM_APP + 1)
 #define WM_APP_OBJECT_UPDATED (WM_APP + 2)
+#define TIMER_ID_WAIT_BUTTON_RELEASE 1	// マウス左ボタンが離されるまで実更新を先送りするためのポーリング用タイマー
+#define BUTTON_RELEASE_POLL_MS 10		// 左ボタン押下中の再チェック間隔(g_debounce_secondsとは別物)
 
 //---------------------------------------------------------------------
 //	グローバルハンドル
@@ -63,15 +65,15 @@ HFONT g_note_font = nullptr;	// 補注用のフォント
 //---------------------------------------------------------------------
 //	設定
 //---------------------------------------------------------------------
-// FocusConfirm : 選択オブジェクト変更時に更新する (フォーカスが外れた時、値の変化分をpush)
-// Debounce     : 一定時間ごとに更新する (最終更新からg_debounce_seconds秒操作が無ければpush)
+// FocusConfirm : 選択オブジェクト変更時に更新 (フォーカスが外れた時、値の変化分をpush)
+// Debounce     : 即時更新 (最終更新からg_debounce_seconds秒経つ前に再度更新された場合は前の更新と統合する)
 // KeyOnly      : 上記の自動pushを行わず、手動pushコマンド(キー割り当て)でのみpushする
 // ※手動pushコマンドはモードに関わらず常に有効(いつでも任意のタイミングでpush可能)
 enum class UpdateMode { FocusConfirm, Debounce, KeyOnly };
 std::wstring g_target_palette = L"history";
-UpdateMode g_update_mode = UpdateMode::FocusConfirm;
-int g_debounce_seconds = 2;
-bool g_protect_labeled = true;
+UpdateMode g_update_mode = UpdateMode::Debounce; // 既定は即時更新モード
+int g_debounce_seconds = 2; // 前の色と今の色をまとめる(左上のスロットを更新する)かどうかの閾値
+bool g_protect_labeled = true; // trueの場合、ラベル付きスロットは履歴更新の対象外にする
 bool g_only_when_palette_open = false; // trueの場合、色設定ウィンドウで対象パレットを開いている時だけpushする
 bool g_log_on_update = false; // trueの場合、履歴更新時に「履歴を更新しました」のログを出す
 
@@ -111,6 +113,7 @@ class LastUpdateInfo {
   public:
     std::chrono::steady_clock::time_point last_update_time;
     HistoryWorkingSet original_working_set;
+    std::vector<ColorItemKey> changed_keys; // 前回pushで実際に変化した項目キー(統合可否の判定に使う)
 };
 
 std::optional<LastUpdateInfo> g_last_update_info;
@@ -473,14 +476,30 @@ bool is_target_palette_open(EDIT_SECTION* edit) {
 	return name.size() > suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
+// 2つのColorItemKey集合が同じかどうかを判定する。
+// Debounce時に別の項目(別のColorItemKey)への変更を前回のpushと統合しないための統合可否判定に使う
+bool same_key_set(const std::vector<ColorItemKey>& a, const std::vector<ColorItemKey>& b) {
+	if (a.size() != b.size()) return false;
+	for (auto& ka : a) {
+		bool found = false;
+		for (auto& kb : b) {
+			if (ka == kb) { found = true; break; }
+		}
+		if (!found) return false;
+	}
+	return true;
+}
+
 // beforeとafterを項目キーで突き合わせ、値が変化した(または新規に増えた)色だけを履歴へ反映する。
 // respect_palette_open_option: trueの場合のみ「historyパレットを開いているときのみ更新する」
 // オプションを適用する。手動pushコマンドはこのオプションに関わらず常に実行したいためfalseを渡す。
-// use_previous_snapshot_if_not_stale: 一定秒数以内に前回のpushがあれば、前回のpush時点のスナップショットをbeforeとして使う。
+// use_previous_snapshot_if_not_stale: 一定秒数以内に前回のpushがあれば、かつ変化した項目が前回と
+// 同じであれば、前回のpush時点のスナップショットをbeforeとして使う。
 void push_changed_colors(EDIT_SECTION* edit, const std::vector<ColorItemValue>& before, const std::vector<ColorItemValue>& after, bool respect_palette_open_option, bool use_previous_snapshot_if_not_stale) {
 	if (respect_palette_open_option && g_only_when_palette_open && !is_target_palette_open(edit)) return;
 
 	std::vector<std::array<unsigned char, 3>> changed;
+	std::vector<ColorItemKey> changed_keys;
 	for (auto& cur : after) {
 		bool same_as_before = false;
 		for (auto& prev : before) {
@@ -489,7 +508,10 @@ void push_changed_colors(EDIT_SECTION* edit, const std::vector<ColorItemValue>& 
 				break;
 			}
 		}
-		if (!same_as_before) changed.push_back({ cur.r, cur.g, cur.b });
+		if (!same_as_before) {
+			changed.push_back({ cur.r, cur.g, cur.b });
+			changed_keys.push_back(cur.key);
+		}
 	}
 	if (changed.empty()) return;
 
@@ -499,20 +521,20 @@ void push_changed_colors(EDIT_SECTION* edit, const std::vector<ColorItemValue>& 
 		log_line(L"[PaletteHistory] パレット「" + g_target_palette + L"」が見つからないため更新をスキップしました");
 		return;
 	}
-  if (use_previous_snapshot_if_not_stale && g_last_update_info.has_value()) {
-    auto now = std::chrono::steady_clock::now();
-    auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - g_last_update_info->last_update_time).count();
-    if (elapsed <= g_debounce_seconds) {
-      ws = g_last_update_info->original_working_set; // 前回push時点のスナップショットを使う
-    }
-  }
-  HistoryWorkingSet original_ws = ws; // 元の状態を保持
+	if (use_previous_snapshot_if_not_stale && g_last_update_info.has_value()) {
+		auto now = std::chrono::steady_clock::now();
+		auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - g_last_update_info->last_update_time).count();
+		if (elapsed <= g_debounce_seconds && same_key_set(g_last_update_info->changed_keys, changed_keys)) {
+			ws = g_last_update_info->original_working_set; // 前回push時点のスナップショットを使う
+		}
+	}
+	HistoryWorkingSet original_ws = ws; // 元の状態を保持
 	for (auto& c : changed) {
 		apply_mru_update(ws, c[0], c[1], c[2]);
 	}
 	flush_working_set(edit, ws);
 
-  g_last_update_info = LastUpdateInfo{ std::chrono::steady_clock::now(), original_ws };
+	g_last_update_info = LastUpdateInfo{ std::chrono::steady_clock::now(), original_ws, changed_keys };
 }
 
 //=======================================================================
@@ -554,9 +576,21 @@ void apply_settings_from_ui() {
 	g_log_on_update = (SendMessage(g_check_log_update, BM_GETCHECK, 0, 0) == BST_CHECKED);
 }
 
+// Debounceモードの実更新処理。左ボタンが離されている(ドラッグ中でない)ことを
+// 呼び出し側で確認してから呼ぶ。
+void run_debounce_push() {
+	edit_handle->call_edit_section_param(nullptr, [](void*, EDIT_SECTION* edit) {
+		OBJECT_HANDLE obj = edit->get_focus_object();
+		std::vector<ColorItemValue> current;
+		collect_object_colors(edit, obj, current);
+		push_changed_colors(edit, g_focus_snapshot, current, true, true);
+		g_focus_snapshot = current; // 次回のデバウンス比較の基準を更新
+	});
+}
+
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
 	switch (message) {
-		case WM_APP_FOCUS_CHANGED: {
+		case WM_APP_FOCUS_CHANGED: { // 選択オブジェクト変更時に更新モードで使用
 			edit_handle->call_edit_section_param(nullptr, [](void*, EDIT_SECTION* edit) {
 				OBJECT_HANDLE new_focus = edit->get_focus_object();
 				if (!g_has_last_focus || g_last_focus_object != new_focus) {
@@ -577,17 +611,24 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
 			return 0;
 		}
 
-		case WM_APP_OBJECT_UPDATED:
+		case WM_APP_OBJECT_UPDATED: // 即時更新モードで使用
+			// マウスを離す前にcall_edit_section_param()を呼ぶとUndo履歴が破壊されてしまうため、
+			// マウスが離されてから少し待ってから実行する。
 			if (g_update_mode == UpdateMode::Debounce) {
-        edit_handle->call_edit_section_param(nullptr, [](void*, EDIT_SECTION* edit) {
-          OBJECT_HANDLE obj = edit->get_focus_object();
-          std::vector<ColorItemValue> current;
-          collect_object_colors(edit, obj, current);
-          push_changed_colors(edit, g_focus_snapshot, current, true, true);
-          g_focus_snapshot = current; // 次回のデバウンス比較の基準を更新
-        });
-        return 0;
-      }
+				SetTimer(hwnd, TIMER_ID_WAIT_BUTTON_RELEASE, BUTTON_RELEASE_POLL_MS, nullptr);
+			}
+			return 0;
+
+		case WM_TIMER: 
+			if (wparam == TIMER_ID_WAIT_BUTTON_RELEASE) {
+				if (GetAsyncKeyState(VK_LBUTTON) & 0x8000) {
+					SetTimer(hwnd, TIMER_ID_WAIT_BUTTON_RELEASE, BUTTON_RELEASE_POLL_MS, nullptr);
+					return 0;
+				}
+				KillTimer(hwnd, TIMER_ID_WAIT_BUTTON_RELEASE);
+				run_debounce_push();
+				return 0;
+			}
 			break;
 	}
 	return DefWindowProc(hwnd, message, wparam, lparam);
@@ -648,7 +689,7 @@ LRESULT CALLBACK config_dlg_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM 
 }
 // 設定ダイアログのUI
 void show_config_dialog(HWND parent, HINSTANCE dll_hinst) {
-	int dw = 400, dh = 520;
+	int dw = 430, dh = 520;
 	int x = CW_USEDEFAULT, y = CW_USEDEFAULT;
 	if (parent && IsWindow(parent)) {
 		RECT prc;
@@ -665,20 +706,21 @@ void show_config_dialog(HWND parent, HINSTANCE dll_hinst) {
 		x, y, dw, dh, parent, nullptr, hinst, nullptr);
 	if (!dlg) return;
 
-	CreateWindowEx(0, WC_STATIC, config->translate(config, L"対象パレット名:"), WS_VISIBLE | WS_CHILD, 16, 16, 130, 30, dlg, nullptr, hinst, nullptr);
+	CreateWindowEx(0, WC_STATIC, config->translate(config, L"対象パレット名："), WS_VISIBLE | WS_CHILD, 16, 16, 170, 30, dlg, nullptr, hinst, nullptr);
 	g_edit_palette_name = CreateWindowEx(WS_EX_CLIENTEDGE, WC_EDIT, L"history", WS_VISIBLE | WS_CHILD | WS_TABSTOP,
-		170, 18, 170, 26, dlg, (HMENU)IDC_EDIT_PALETTE_NAME, hinst, nullptr);
+		180, 18, 170, 26, dlg, (HMENU)IDC_EDIT_PALETTE_NAME, hinst, nullptr);
 
-	g_radio_focus = CreateWindowEx(0, WC_BUTTON, config->translate(config, L"選択オブジェクト変更時に更新する"), WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_AUTORADIOBUTTON | WS_GROUP,
+	g_radio_focus = CreateWindowEx(0, WC_BUTTON, config->translate(config, L"選択オブジェクト変更時に更新"), WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_AUTORADIOBUTTON | WS_GROUP,
 		16, 64, 320, 24, dlg, (HMENU)IDC_RADIO_FOCUS, hinst, nullptr);
-	g_radio_debounce = CreateWindowEx(0, WC_BUTTON, config->translate(config, L"一定時間ごとに更新する"), WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_AUTORADIOBUTTON,
+	g_radio_debounce = CreateWindowEx(0, WC_BUTTON, config->translate(config, L"即時更新"), WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_AUTORADIOBUTTON,
 		16, 100, 320, 24, dlg, (HMENU)IDC_RADIO_DEBOUNCE, hinst, nullptr);
 
-	CreateWindowEx(0, WC_STATIC, config->translate(config, L"更新間隔(秒):"), WS_VISIBLE | WS_CHILD, 34, 130, 130, 30, dlg, nullptr, hinst, nullptr);
+	CreateWindowEx(0, WC_STATIC, config->translate(config, L"纏め秒数閾値："), WS_VISIBLE | WS_CHILD, 34, 130, 170, 30, dlg, nullptr, hinst, nullptr);
 	g_edit_debounce_sec = CreateWindowEx(WS_EX_CLIENTEDGE, WC_EDIT, L"2", WS_VISIBLE | WS_CHILD | WS_TABSTOP | ES_NUMBER,
-		170, 132, 60, 26, dlg, (HMENU)IDC_EDIT_DEBOUNCE_SEC, hinst, nullptr);
+		180, 132, 60, 26, dlg, (HMENU)IDC_EDIT_DEBOUNCE_SEC, hinst, nullptr);
+	CreateWindowEx(0, WC_STATIC, config->translate(config, L"秒"), WS_VISIBLE | WS_CHILD, 250, 130, 30, 30, dlg, nullptr, hinst, nullptr);
 
-	g_radio_keyonly = CreateWindowEx(0, WC_BUTTON, config->translate(config, L"キーを押した時のみ更新する"), WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_AUTORADIOBUTTON,
+	g_radio_keyonly = CreateWindowEx(0, WC_BUTTON, config->translate(config, L"キーを押した時のみ更新"), WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_AUTORADIOBUTTON,
 		16, 168, 300, 24, dlg, (HMENU)IDC_RADIO_KEYONLY, hinst, nullptr);
 
 	// 補注は小さく表示
@@ -696,16 +738,16 @@ void show_config_dialog(HWND parent, HINSTANCE dll_hinst) {
 	g_check_protect = CreateWindowEx(0, WC_BUTTON, config->translate(config, L"名前付きスロットを保護"), WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
 		16, 300, 300, 24, dlg, (HMENU)IDC_CHECK_PROTECT, hinst, nullptr);
 
-	g_check_palette_open = CreateWindowEx(0, WC_BUTTON, config->translate(config, L"対象パレットを開いているときのみ更新する"), WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
-		16, 328, 340, 24, dlg, (HMENU)IDC_CHECK_PALETTE_OPEN, hinst, nullptr);
+	g_check_palette_open = CreateWindowEx(0, WC_BUTTON, config->translate(config, L"対象パレットを開いているときのみ更新"), WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
+		16, 328, 400, 24, dlg, (HMENU)IDC_CHECK_PALETTE_OPEN, hinst, nullptr);
 
 	g_check_log_update = CreateWindowEx(0, WC_BUTTON, config->translate(config, L"履歴更新時にログを出力する"), WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
 		16, 356, 340, 24, dlg, (HMENU)IDC_CHECK_LOG_UPDATE, hinst, nullptr);
 
 	CreateWindowEx(0, WC_BUTTON, config->translate(config, L"OK"), WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_DEFPUSHBUTTON | WS_GROUP,
-		60, 414, 100, 30, dlg, (HMENU)IDC_BTN_OK, hinst, nullptr);
+		75, 414, 100, 30, dlg, (HMENU)IDC_BTN_OK, hinst, nullptr);
 	CreateWindowEx(0, WC_BUTTON, config->translate(config, L"キャンセル"), WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
-		220, 414, 100, 30, dlg, (HMENU)IDC_BTN_CANCEL, hinst, nullptr);
+		235, 414, 100, 30, dlg, (HMENU)IDC_BTN_CANCEL, hinst, nullptr);
 
 	SendMessage(dlg, DM_SETDEFID, IDC_BTN_OK, 0);
 	populate_dialog_from_settings();

@@ -6,7 +6,7 @@
 //		オブジェクトの色設定項目に使われた色を自動的に先頭へ積み上げていく。
 //		AviUtl2側のプリセット名(ラベル)が付いたスロットは更新対象から除外する。
 //
-//	v1.2 By teruyoshi
+//	v1.3 By teruyoshi
 //----------------------------------------------------------------------------------
 #define NOMINMAX
 #include <windows.h>
@@ -39,8 +39,9 @@
 
 #define WM_APP_FOCUS_CHANGED  (WM_APP + 1)
 #define WM_APP_OBJECT_UPDATED (WM_APP + 2)
-#define TIMER_ID_WAIT_BUTTON_RELEASE 1	// マウス左ボタンが離されるまで実更新を先送りするためのポーリング用タイマー
-#define BUTTON_RELEASE_POLL_MS 10		// 左ボタン押下中の再チェック間隔(g_debounce_secondsとは別物)
+#define TIMER_ID_WAIT_EDIT_SETTLE 1	// 本体側の編集操作が完了するまでイベント処理を先送りするためのポーリング用タイマー
+#define EDIT_SETTLE_POLL_MS 10			// 編集操作完了の再チェック間隔(g_debounce_secondsとは別物)
+#define EDIT_SETTLE_MS 150				// ボタン解放・最後のイベントの両方からこの時間が経過したら本体の編集が確定したとみなす
 
 //---------------------------------------------------------------------
 //	グローバルハンドル
@@ -118,12 +119,18 @@ class LastUpdateInfo {
 
 std::optional<LastUpdateInfo> g_last_update_info;
 
+// 本体側の編集操作(ドラッグ等)の完了を待ってから処理するイベントの保留状態と、判定用の時刻(GetTickCount64の値)
+bool g_pending_focus_change = false;
+bool g_pending_object_update = false;
+ULONGLONG g_last_event_tick = 0;
+ULONGLONG g_button_release_tick = 0;
+
 //---------------------------------------------------------------------
 //	汎用プラグイン構造体定義
 //---------------------------------------------------------------------
 COMMON_PLUGIN_TABLE common_plugin_table = {
 	L"Palette History",
-	L"Palette History version 0.1 By teruyoshi",
+	L"Palette History version 1.3 By teruyoshi",
 };
 
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* handle) {
@@ -576,7 +583,18 @@ void apply_settings_from_ui() {
 	g_log_on_update = (SendMessage(g_check_log_update, BM_GETCHECK, 0, 0) == BST_CHECKED);
 }
 
-// Debounceモードの実更新処理。左ボタンが離されている(ドラッグ中でない)ことを
+// 本体側でマウスによる編集操作(ドラッグ等)が継続中かどうかを調べる。
+bool is_host_edit_operation_active() {
+	if (GetAsyncKeyState(VK_LBUTTON) & 0x8000) return true;
+	HWND fg = GetForegroundWindow();
+	if (!fg) return false;
+	GUITHREADINFO gti = { sizeof(GUITHREADINFO) };
+	if (!GetGUIThreadInfo(GetWindowThreadProcessId(fg, nullptr), &gti)) return false;
+	if (gti.hwndCapture) return true;
+	return (gti.flags & (GUI_INMOVESIZE | GUI_INMENUMODE | GUI_POPUPMENUMODE)) != 0;
+}
+
+// Debounceモードの実更新処理。本体側の編集操作が完了している(ドラッグ中でない)ことを
 // 呼び出し側で確認してから呼ぶ。
 void run_debounce_push() {
 	edit_handle->call_edit_section_param(nullptr, [](void*, EDIT_SECTION* edit) {
@@ -588,45 +606,66 @@ void run_debounce_push() {
 	});
 }
 
+// 選択オブジェクト変更時の処理。本体側の編集操作が完了していることを呼び出し側で確認してから呼ぶ。
+void run_focus_change() {
+	edit_handle->call_edit_section_param(nullptr, [](void*, EDIT_SECTION* edit) {
+		OBJECT_HANDLE new_focus = edit->get_focus_object();
+		if (!g_has_last_focus || g_last_focus_object != new_focus) {
+			// フォーカスが外れる直前のオブジェクトについて、フォーカスされた
+			// 時点で取ったスナップショット(g_focus_snapshot)と現在値を比較し、
+			// 実際に値が変わった項目だけを履歴へpushする
+			if (g_update_mode == UpdateMode::FocusConfirm && g_has_last_focus && g_last_focus_object) {
+				std::vector<ColorItemValue> current;
+				collect_object_colors(edit, g_last_focus_object, current);
+				push_changed_colors(edit, g_focus_snapshot, current, true, false);
+			}
+			// 新しくフォーカスされたオブジェクトの色情報を次回比較用の基準値として保存
+			collect_object_colors(edit, new_focus, g_focus_snapshot);
+			g_last_focus_object = new_focus;
+			g_has_last_focus = true;
+		}
+	});
+}
+
+// 本体側の編集操作の完了待ちを開始する(判定はWM_TIMER側)
+void start_wait_edit_settle(HWND hwnd) {
+	g_last_event_tick = GetTickCount64();
+	SetTimer(hwnd, TIMER_ID_WAIT_EDIT_SETTLE, EDIT_SETTLE_POLL_MS, nullptr);
+}
+
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
 	switch (message) {
-		case WM_APP_FOCUS_CHANGED: { // 選択オブジェクト変更時に更新モードで使用
-			edit_handle->call_edit_section_param(nullptr, [](void*, EDIT_SECTION* edit) {
-				OBJECT_HANDLE new_focus = edit->get_focus_object();
-				if (!g_has_last_focus || g_last_focus_object != new_focus) {
-					// フォーカスが外れる直前のオブジェクトについて、フォーカスされた
-					// 時点で取ったスナップショット(g_focus_snapshot)と現在値を比較し、
-					// 実際に値が変わった項目だけを履歴へpushする
-					if (g_update_mode == UpdateMode::FocusConfirm && g_has_last_focus && g_last_focus_object) {
-						std::vector<ColorItemValue> current;
-						collect_object_colors(edit, g_last_focus_object, current);
-						push_changed_colors(edit, g_focus_snapshot, current, true, false);
-					}
-					// 新しくフォーカスされたオブジェクトの色情報を次回比較用の基準値として保存
-					collect_object_colors(edit, new_focus, g_focus_snapshot);
-					g_last_focus_object = new_focus;
-					g_has_last_focus = true;
-				}
-			});
+		case WM_APP_FOCUS_CHANGED:
+			g_pending_focus_change = true;
+			start_wait_edit_settle(hwnd);
 			return 0;
-		}
 
 		case WM_APP_OBJECT_UPDATED: // 即時更新モードで使用
-			// マウスを離す前にcall_edit_section_param()を呼ぶとUndo履歴が破壊されてしまうため、
-			// マウスが離されてから少し待ってから実行する。
 			if (g_update_mode == UpdateMode::Debounce) {
-				SetTimer(hwnd, TIMER_ID_WAIT_BUTTON_RELEASE, BUTTON_RELEASE_POLL_MS, nullptr);
+				g_pending_object_update = true;
+				start_wait_edit_settle(hwnd);
 			}
 			return 0;
 
-		case WM_TIMER: 
-			if (wparam == TIMER_ID_WAIT_BUTTON_RELEASE) {
-				if (GetAsyncKeyState(VK_LBUTTON) & 0x8000) {
-					SetTimer(hwnd, TIMER_ID_WAIT_BUTTON_RELEASE, BUTTON_RELEASE_POLL_MS, nullptr);
+		case WM_TIMER:
+			if (wparam == TIMER_ID_WAIT_EDIT_SETTLE) {
+				if (is_host_edit_operation_active()) {
+					g_button_release_tick = 0;
 					return 0;
 				}
-				KillTimer(hwnd, TIMER_ID_WAIT_BUTTON_RELEASE);
-				run_debounce_push();
+				ULONGLONG now = GetTickCount64();
+				if (g_button_release_tick == 0) g_button_release_tick = now;
+				if (now - std::max(g_button_release_tick, g_last_event_tick) < EDIT_SETTLE_MS) return 0;
+				KillTimer(hwnd, TIMER_ID_WAIT_EDIT_SETTLE);
+				g_button_release_tick = 0;
+				if (g_pending_focus_change) {
+					g_pending_focus_change = false;
+					run_focus_change();
+				}
+				if (g_pending_object_update) {
+					g_pending_object_update = false;
+					if (g_update_mode == UpdateMode::Debounce) run_debounce_push();
+				}
 				return 0;
 			}
 			break;
